@@ -97,7 +97,7 @@ flowchart TB
     subgraph app [backend/app]
         direction TB
         
-        subgraph adapters [Adapters Layer (API)]
+        subgraph adapters ["Adapters Layer (API)"]
             API[API Routes]
         end
         
@@ -422,7 +422,7 @@ flowchart TB
         Gateway[GoogleMapsGatewayImpl]
     end
     
-    subgraph adapters [Adapters Layer (API)]
+    subgraph adapters ["Adapters Layer (API)"]
         Router[API Router]
     end
     
