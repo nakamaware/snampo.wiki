@@ -40,14 +40,14 @@ backend/app/
 │   └── exceptions/         # ドメイン例外
 ├── application/            # Application Layer
 │   ├── usecases/           # ユースケース
-│   ├── services/           # アプリケーションサービス
 │   └── gateway_interfaces/ # Gatewayインターフェース（Port）
-├── adapters/               # Adapters Layer
-│   ├── api/                # FastAPI ルーター・スキーマ
-│   ├── gateways/           # Gateway実装（Adapter）
-│   └── client_interfaces/  # Clientインターフェース
+├── api/                    # Adapters Layer（API層）
+│   ├── routes/             # FastAPI ルーター
+│   ├── schemas/            # リクエスト/レスポンススキーマ
+│   └── openapi.py          # OpenAPI設定
 ├── infrastructure/         # Infrastructure Layer（最も外側）
-│   └── clients/            # 外部APIクライアント実装
+│   ├── gateways/           # Gateway実装（Adapter）
+│   └── mappers/            # データ変換ユーティリティ
 ├── container.py            # DIコンテナ設定
 ├── config.py               # 設定・環境変数
 └── main.py                 # エントリーポイント
@@ -63,7 +63,6 @@ sequenceDiagram
     participant R as Router
     participant U as UseCase
     participant G as Gateway
-    participant I as Client Impl
     participant API as Google Maps API
 
     C->>R: GET /route
@@ -71,17 +70,13 @@ sequenceDiagram
     
     U->>U: generate_random_point()
     U->>G: get_directions()
-    G->>I: fetch_directions()
-    I->>API: HTTP Request
-    API-->>I: Response
-    I-->>G: dict
+    G->>API: HTTP Request
+    API-->>G: Response
     G-->>U: Coordinates
     
     U->>G: get_street_view_metadata()
-    G->>I: fetch_street_view_metadata()
-    I->>API: HTTP Request
-    API-->>I: Response
-    I-->>G: dict
+    G->>API: HTTP Request
+    API-->>G: Response
     G-->>U: StreetViewMetadata
     
     U-->>R: RouteResultDto
@@ -102,9 +97,8 @@ flowchart TB
     subgraph app [backend/app]
         direction TB
         
-        subgraph adapters [Adapters Layer]
+        subgraph adapters [Adapters Layer (API)]
             API[API Routes]
-            GatewayImpl[Gateway Impl]
         end
         
         subgraph application [Application Layer]
@@ -119,7 +113,7 @@ flowchart TB
         end
         
         subgraph infra [Infrastructure Layer]
-            ClientImpl[API Client Impl]
+            GatewayImpl[Gateway Impl]
         end
     end
 
@@ -127,8 +121,7 @@ flowchart TB
     API --> UseCase
     UseCase --> GatewayIf
     GatewayImpl -.implements.-> GatewayIf
-    GatewayImpl --> ClientImpl
-    ClientImpl --> GoogleAPI
+    GatewayImpl --> GoogleAPI
     
     UseCase --> VO
     UseCase --> DomainSvc
@@ -142,12 +135,12 @@ flowchart TB
 ```
 外側（変わりやすい）
     ┌─────────────────────────┐
-    │   Infrastructure Layer  │  ← 外部APIとの通信
+    │   Infrastructure Layer  │  ← 外部APIとの通信、Gateway実装
     └───────────┬─────────────┘
                 │ OK (1層内側)
                 ▼
     ┌─────────────────────────┐
-    │     Adapters Layer      │  ← HTTP、Gateway実装
+    │     Adapters Layer      │  ← HTTP（API層のみ）
     └───────────┬─────────────┘
                 │ OK (1層内側)
                 ▼
@@ -161,6 +154,29 @@ flowchart TB
     └─────────────────────────┘
 内側（安定）
 ```
+
+> [!NOTE]
+> **Gateway実装の配置について**
+>
+> 一般的なClean Architectureでは、Gateway実装は **Adapters層（Interface Adapters層）** に配置されます。
+> 本プロジェクトでは、Gateway実装を **Infrastructure層** に配置しています。
+>
+> **一般的な構成**:
+> ```
+> Adapters層: Gateway実装（HTTP通信も担当）
+> Infrastructure層: 外部ライブラリの設定、DB接続など
+> ```
+>
+> **本プロジェクトの構成**:
+> ```
+> Adapters層（API層）: HTTPエンドポイント、スキーマ定義のみ
+> Infrastructure層: Gateway実装（HTTP通信も担当）
+> ```
+>
+> **なぜこうしているか**:
+> - Gateway実装が外部APIとの通信を直接担当しているため、Infrastructure層に配置
+> - API層とGateway実装を分離することで、責務が明確になる
+> - 将来的にGateway実装をAdapters層に移動することも可能
 
 > [!WARNING]
 > **例外: Domain層のオブジェクト**
@@ -203,15 +219,25 @@ flowchart TB
 
 ```python
 # domain/value_objects/coordinate.py
-@dataclass(frozen=True)
-class Coordinate:
+class Coordinate(BaseModel):
     """座標を表す値オブジェクト"""
-    latitude: Latitude
-    longitude: Longitude
+    
+    model_config = ConfigDict(frozen=True)
+    
+    latitude: float = Field(
+        ge=-90.0,
+        le=90.0,
+        description="緯度の値 (-90から90の範囲)",
+    )
+    longitude: float = Field(
+        ge=-180.0,
+        le=180.0,
+        description="経度の値 (-180から180の範囲)",
+    )
 
     def to_float_tuple(self) -> tuple[float, float]:
         """floatのタプルに変換"""
-        return (self.latitude.to_float(), self.longitude.to_float())
+        return (self.latitude, self.longitude)
 ```
 
 ```python
@@ -237,14 +263,13 @@ def calculate_midpoint(route_coordinates: list[Coordinate]) -> Coordinate:
 | ディレクトリ          | 役割                                       | 例                     |
 | --------------------- | ------------------------------------------ | ---------------------- |
 | `usecases/`           | ビジネスフローの調整                       | `GenerateRouteUseCase` |
-| `services/`           | 複数ユースケースで共有するロジック         | `StreetViewService`    |
-| `gateway_interfaces/` | 外部サービスへのポート（インターフェース） | `GoogleMapsGatewayIf`  |
+| `gateway_interfaces/` | 外部サービスへのポート（インターフェース） | `GoogleMapsGateway`    |
 
 #### コード例
 
 ```python
-# application/gateway_interfaces/google_maps_gateway_if.py
-class GoogleMapsGatewayIf(ABC):
+# application/gateway_interfaces/google_maps_gateway.py
+class GoogleMapsGateway(ABC):
     """外部サービスへのポート（インターフェース）"""
     
     @abstractmethod
@@ -259,7 +284,7 @@ class GenerateRouteUseCase:
     """ルート生成ユースケース"""
     
     @inject
-    def __init__(self, google_maps_gateway: GoogleMapsGatewayIf):
+    def __init__(self, google_maps_gateway: GoogleMapsGateway):
         # インターフェースに依存（実装には依存しない）
         self.google_maps_gateway = google_maps_gateway
 
@@ -279,49 +304,39 @@ class GenerateRouteUseCase:
         return RouteResultDto(...)
 ```
 
-### Adapters Layer
+### Adapters Layer（API層）
 
 **外部との境界**を担当します。外部からの入力を内部形式に変換し、内部の出力を外部形式に変換します。
 
-> [!TIP]
-> **Gateway と Client の2層構造について**
+> [!NOTE]
+> **Adapters層の範囲について**
 >
-> 本プロジェクトでは Gateway と Client を分離しています。
-> これは Clean Architecture の原則（Interface Adapters 層と Frameworks & Drivers 層の分離）に忠実に沿った構成です。
-> 一般的には GatewayImpl が直接 HTTP 通信も担当することが多いですが、本プロジェクトではより細かく責務を分離しています。
+> 一般的なClean Architectureでは、Adapters層（Interface Adapters層）には以下が含まれます：
+> - HTTPエンドポイント（Controller）
+> - Gateway実装（外部サービスへのアダプター）
+> - データベースアクセスの実装
 >
-> ```
-> 一般的な構成:
->   UseCase → GatewayIf ← GatewayImpl（HTTP通信も担当）
->
-> 本プロジェクトの構成:
->   UseCase → GatewayIf ← GatewayImpl → ClientIf ← ClientImpl（HTTP通信）
-> ```
->
-> **分離のメリット**:
-> - Gateway: ビジネスロジック寄りの責務（レスポンスのパース、Domain オブジェクトへの変換、キャッシュ）
-> - Client: 技術的な責務（HTTP通信、タイムアウト処理、エラーハンドリング）
-> - 責務を分離することで、それぞれのテストが書きやすくなる
+> 本プロジェクトでは、Adapters層は **API層のみ** となっており、Gateway実装はInfrastructure層に配置しています。
+> これは、Gateway実装が外部APIとのHTTP通信を直接担当しているためです。
 
 #### 特徴
 
 - HTTPリクエスト/レスポンスの処理
-- Application層のインターフェースを実装（Gateway）
-- Infrastructure層のインターフェースを定義（Client）
+- FastAPIルーターとスキーマ定義
+- Application層のUseCaseを呼び出し
 
 #### ディレクトリ構成
 
-| ディレクトリ         | 役割                               | 例                      |
-| -------------------- | ---------------------------------- | ----------------------- |
-| `api/routes/`        | HTTPエンドポイント                 | `/route`, `/streetview` |
-| `api/schemas/`       | リクエスト/レスポンススキーマ      | `RouteResponse`         |
-| `gateways/`          | Gatewayインターフェースの実装      | `GoogleMapsGatewayImpl` |
-| `client_interfaces/` | 外部クライアントのインターフェース | `GoogleMapsClientIf`    |
+| ディレクトリ     | 役割                          | 例              |
+| ---------------- | ----------------------------- | --------------- |
+| `api/routes/`    | HTTPエンドポイント            | `/route`        |
+| `api/schemas/`   | リクエスト/レスポンススキーマ | `RouteResponse` |
+| `api/openapi.py` | OpenAPIスキーマ設定           |                 |
 
 #### コード例
 
 ```python
-# adapters/api/routes/route.py
+# api/routes/route.py
 @router.get("/route")
 def route(
     current_lat: float = Query(...),
@@ -339,48 +354,51 @@ def route(
     return RouteResponse.from_dto(result)
 ```
 
-```python
-# adapters/gateways/google_maps_gateway_impl.py
-class GoogleMapsGatewayImpl(GoogleMapsGatewayIf):
-    """Application層のインターフェースを実装"""
-    
-    @inject
-    def __init__(self, google_maps_client: GoogleMapsClientIf):
-        self._client = google_maps_client  # Infrastructure層のインターフェースを使用
-
-    def get_directions(self, origin: Coordinate, destination: Coordinate) -> tuple[list[Coordinate], str]:
-        # 座標を文字列に変換してClientに渡す
-        origin_str = f"{origin.latitude.to_float()},{origin.longitude.to_float()}"
-        data = self._client.fetch_directions(origin_str, destination_str)
-        
-        # レスポンスをDomain層のオブジェクトに変換
-        return self._parse_response(data)
-```
-
 ### Infrastructure Layer（最も外側）
 
 **外部サービスとの通信**を実装します。HTTP通信、DB接続など技術的な詳細を担当します。
+
+> [!NOTE]
+> **Gateway実装の配置について**
+>
+> 一般的なClean Architectureでは、Gateway実装は **Adapters層（Interface Adapters層）** に配置されますが、
+> 本プロジェクトでは **Infrastructure層** に配置しています。
+> Gateway実装が外部APIとのHTTP通信を直接担当しているため、技術的な詳細を扱うInfrastructure層に配置しています。
 
 #### 特徴
 
 - 実際のHTTPリクエストを発行
 - 外部ライブラリ（requests等）に依存
 - エラーをDomain層の例外に変換
+- Application層のGatewayインターフェースを実装
 
 #### ディレクトリ構成
 
-| ディレクトリ | 役割            | 例                     |
-| ------------ | --------------- | ---------------------- |
-| `clients/`   | 外部API呼び出し | `GoogleMapsClientImpl` |
+| ディレクトリ | 役割                          | 例                      |
+| ------------ | ----------------------------- | ----------------------- |
+| `gateways/`  | Gatewayインターフェースの実装 | `GoogleMapsGatewayImpl` |
+| `mappers/`   | データ変換ユーティリティ      | `polyline_mapper`       |
 
 #### コード例
 
 ```python
-# infrastructure/clients/google_maps_client_impl.py
-class GoogleMapsClientImpl(GoogleMapsClientIf):
-    """外部APIクライアントの実装"""
+# infrastructure/gateways/google_maps_gateway_impl.py
+class GoogleMapsGatewayImpl(GoogleMapsGateway):
+    """Application層のGatewayインターフェースを実装"""
 
-    def fetch_directions(self, origin: str, destination: str) -> dict:
+    def get_directions(self, origin: Coordinate, destination: Coordinate) -> tuple[list[Coordinate], str]:
+        # 座標を文字列に変換
+        origin_str = f"{origin.latitude},{origin.longitude}"
+        destination_str = f"{destination.latitude},{destination.longitude}"
+        
+        # HTTPリクエストを発行
+        data = self._fetch_directions(origin_str, destination_str)
+        
+        # レスポンスをDomain層のオブジェクトに変換
+        route_coordinates = self._parse_response(data)
+        return route_coordinates, overview_polyline
+
+    def _fetch_directions(self, origin: str, destination: str) -> dict:
         url = "https://maps.googleapis.com/maps/api/directions/json"
         params = {"origin": origin, "destination": destination, "key": GOOGLE_API_KEY}
 
@@ -401,18 +419,16 @@ class GoogleMapsClientImpl(GoogleMapsClientIf):
 ```mermaid
 flowchart TB
     subgraph infra [Infrastructure Layer]
-        Client[GoogleMapsClientImpl]
+        Gateway[GoogleMapsGatewayImpl]
     end
     
-    subgraph adapters [Adapters Layer]
+    subgraph adapters [Adapters Layer (API)]
         Router[API Router]
-        Gateway[GoogleMapsGatewayImpl]
-        ClientIf[GoogleMapsClientIf]
     end
     
     subgraph application [Application Layer]
         UseCase[GenerateRouteUseCase]
-        GatewayIf[GoogleMapsGatewayIf]
+        GatewayIf[GoogleMapsGateway]
     end
     
     subgraph domain [Domain Layer]
@@ -425,8 +441,6 @@ flowchart TB
     UseCase -->|uses| VO
     UseCase -->|uses| DomainSvc
     Gateway -.implements.-> GatewayIf
-    Gateway -->|uses| ClientIf
-    Client -.implements.-> ClientIf
 ```
 
 ## 採用している設計パターン
@@ -451,40 +465,63 @@ flowchart TB
 
 ```python
 # domain/value_objects/coordinate.py
-@dataclass(frozen=True)  # frozen=True で不変に
-class Latitude:
-    """緯度を表す値オブジェクト"""
-    value: float
-
-    def __post_init__(self) -> None:
-        # 生成時にバリデーション（自己検証）
-        if not (-90.0 <= self.value <= 90.0):
-            raise ValueError(f"Latitude must be between -90 and 90, got {self.value}")
-
-    def to_float(self) -> float:
-        return self.value
-
-
-@dataclass(frozen=True)
-class Coordinate:
+class Coordinate(BaseModel):
     """座標を表す値オブジェクト（緯度+経度）"""
-    latitude: Latitude
-    longitude: Longitude
+    
+    model_config = ConfigDict(frozen=True)  # frozen=True で不変に
 
-    # 等価性は値で判断
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, Coordinate):
-            return False
-        return (
-            self.latitude.value == other.latitude.value
-            and self.longitude.value == other.longitude.value
-        )
+    latitude: float = Field(
+        ge=-90.0,
+        le=90.0,
+        description="緯度の値 (-90から90の範囲)",
+    )
+    longitude: float = Field(
+        ge=-180.0,
+        le=180.0,
+        description="経度の値 (-180から180の範囲)",
+    )
+
+    def to_float_tuple(self) -> tuple[float, float]:
+        """floatのタプルに変換"""
+        return (self.latitude, self.longitude)
 ```
+
+> [!NOTE]
+> **値オブジェクトの実装について**
+>
+> 一般的なClean ArchitectureやDDDでは、値オブジェクトは **`@dataclass(frozen=True)`** で実装されることが多いです。
+> 本プロジェクトでは、値オブジェクトを **Pydanticの`BaseModel`** として実装しています。
+>
+> **なぜPydanticを使うか**:
+> - `Field`によるバリデーションが自動的に実行される
+> - 型安全性が向上する
+> - FastAPIとの統合が容易（APIスキーマとしても使用可能）
+> - `frozen=True`で不変性を保証できる
+>
+> **一般的な実装**:
+> ```python
+> @dataclass(frozen=True)
+> class Coordinate:
+>     latitude: float
+>     longitude: float
+>     
+>     def __post_init__(self):
+>         if not (-90.0 <= self.latitude <= 90.0):
+>             raise ValueError(...)
+> ```
+>
+> **本プロジェクトの実装**:
+> ```python
+> class Coordinate(BaseModel):
+>     model_config = ConfigDict(frozen=True)
+>     latitude: float = Field(ge=-90.0, le=90.0)
+>     longitude: float = Field(ge=-180.0, le=180.0)
+> ```
 
 #### 利点
 
-- **型安全**: `float` ではなく `Latitude` 型を使うことで、緯度と経度の取り違えを防げる
-- **バリデーション強制**: 不正な値（緯度=999など）はオブジェクト生成時に弾かれる
+- **型安全**: `float` ではなく `Coordinate` 型を使うことで、座標の意味が明確になる
+- **バリデーション強制**: 不正な値（緯度=999など）はオブジェクト生成時に弾かれる（PydanticのFieldによるバリデーション）
 - **ドメイン知識の表現**: コードが業務用語で書かれ、読みやすくなる
 
 ```python
@@ -507,7 +544,7 @@ def get_route(coordinate: Coordinate):  # 意図が明確
 
 | 用語                      | 役割                                                   | 本プロジェクトでの例    |
 | ------------------------- | ------------------------------------------------------ | ----------------------- |
-| **Port（ポート）**        | アプリケーションが外部と通信するためのインターフェース | `GoogleMapsGatewayIf`   |
+| **Port（ポート）**        | アプリケーションが外部と通信するためのインターフェース | `GoogleMapsGateway`     |
 | **Adapter（アダプター）** | ポートの具体的な実装                                   | `GoogleMapsGatewayImpl` |
 
 #### 仕組み
@@ -537,18 +574,38 @@ flowchart LR
 
 ```python
 # Port: Application層で定義（application/gateway_interfaces/）
-class GoogleMapsGatewayIf(ABC):
+class GoogleMapsGateway(ABC):
     @abstractmethod
     def get_directions(self, origin: Coordinate, destination: Coordinate) -> tuple[list[Coordinate], str]:
         """ルートを取得する（方法は問わない）"""
         ...
 
-# Adapter: Adapters層で実装（adapters/gateways/）
-class GoogleMapsGatewayImpl(GoogleMapsGatewayIf):
+# Adapter: Infrastructure層で実装（infrastructure/gateways/）
+class GoogleMapsGatewayImpl(GoogleMapsGateway):
     def get_directions(self, origin: Coordinate, destination: Coordinate) -> tuple[list[Coordinate], str]:
         """Google Maps APIを使ってルートを取得する"""
         # 具体的な実装...
 ```
+
+> [!NOTE]
+> **Adapterの配置について**
+>
+> 一般的なClean Architectureでは、Adapter（Gateway実装）は **Adapters層（Interface Adapters層）** に配置されます。
+> 本プロジェクトでは、Gateway実装を **Infrastructure層** に配置しています。
+>
+> **一般的な構成**:
+> ```
+> Adapters層: Gateway実装（外部サービスへのアダプター）
+> Infrastructure層: 外部ライブラリの設定、DB接続など
+> ```
+>
+> **本プロジェクトの構成**:
+> ```
+> Adapters層（API層）: HTTPエンドポイント、スキーマ定義のみ
+> Infrastructure層: Gateway実装（HTTP通信も担当）
+> ```
+>
+> Gateway実装が外部APIとのHTTP通信を直接担当しているため、技術的な詳細を扱うInfrastructure層に配置しています。
 
 #### 利点
 
@@ -579,7 +636,7 @@ class GenerateRouteUseCase:
 # Good: インターフェースを受け取る
 class GenerateRouteUseCase:
     @inject  # injectorライブラリのデコレータ
-    def __init__(self, gateway: GoogleMapsGatewayIf):  # インターフェースに依存
+    def __init__(self, gateway: GoogleMapsGateway):  # インターフェースに依存
         self.gateway = gateway  # ← 外部から注入される
 ```
 
@@ -594,19 +651,15 @@ flowchart TB
     end
     
     subgraph interfaces [インターフェース]
-        GatewayIf[GoogleMapsGatewayIf]
-        ClientIf[GoogleMapsClientIf]
+        GatewayIf[GoogleMapsGateway]
     end
     
     subgraph implementations [実装]
         GatewayImpl[GoogleMapsGatewayImpl]
-        ClientImpl[GoogleMapsClientImpl]
     end
     
     Bind -->|バインド| GatewayIf
-    Bind -->|バインド| ClientIf
     GatewayImpl -.->|実装| GatewayIf
-    ClientImpl -.->|実装| ClientIf
 ```
 
 ```python
@@ -614,8 +667,7 @@ flowchart TB
 def create_container() -> Injector:
     injector = Injector()
     # インターフェース → 実装 のバインド
-    injector.binder.bind(GoogleMapsClientIf, to=GoogleMapsClientImpl)
-    injector.binder.bind(GoogleMapsGatewayIf, to=GoogleMapsGatewayImpl)
+    injector.binder.bind(GoogleMapsGateway, to=GoogleMapsGatewayImpl)
     return injector
 ```
 
@@ -626,11 +678,11 @@ def create_container() -> Injector:
 class TestGenerateRouteUseCase:
     def test_execute(self):
         # モックを作成
-        mock_gateway = Mock(spec=GoogleMapsGatewayIf)
+        mock_gateway = Mock(spec=GoogleMapsGateway)
         mock_gateway.get_directions.return_value = ([...], "polyline")
 
         # モックを注入してUseCaseをテスト
-        usecase = GenerateRouteUseCase(gateway=mock_gateway)
+        usecase = GenerateRouteUseCase(google_maps_gateway=mock_gateway)
         result = usecase.execute(coordinate, radius)
 
         # 実際のGoogle Maps APIは呼ばれない
@@ -693,7 +745,7 @@ class ExternalServiceValidationError(ExternalServiceError):
 ```
 
 ```python
-# infrastructure/clients/google_maps_client_impl.py
+# infrastructure/gateways/google_maps_gateway_impl.py
 try:
     response = requests.get(url, params=params, timeout=REQUEST_TIMEOUT_SECONDS)
 except Timeout as e:
@@ -709,7 +761,7 @@ except Timeout as e:
 Adapters層（API Router）でドメイン例外をHTTPステータスに変換します。
 
 ```python
-# adapters/api/routes/route.py
+# api/routes/route.py
 try:
     result = usecase.execute(current_coordinate, radius)
     return RouteResponse.from_dto(result)
@@ -768,9 +820,11 @@ flowchart LR
 
 ```python
 # application/usecases/generate_route_usecase.py
-@dataclass(frozen=True)
-class RouteResultDto:
+class RouteResultDto(BaseModel):
     """ルート生成結果DTO（Application層の出力）"""
+    
+    model_config = ConfigDict(frozen=True)
+    
     departure: Coordinate
     destination: Coordinate
     midpoints: list[Coordinate]
@@ -780,7 +834,7 @@ class RouteResultDto:
 ```
 
 ```python
-# adapters/api/schemas/route.py
+# api/schemas/route.py
 class RouteResponse(BaseModel):
     """APIレスポンススキーマ（Adapters層）"""
     departure: Point
@@ -804,10 +858,21 @@ class RouteResponse(BaseModel):
 | 形式 | ビジネスロジックに最適な形式   | API仕様に最適な形式        |
 | 変換 | なし                           | 画像のBase64エンコードなど |
 
+> [!NOTE]
+> **DTOの実装について**
+>
+> 一般的なClean Architectureでは、DTOは`@dataclass`やシンプルなデータクラスとして実装されることが多いです。
+> 本プロジェクトでは、DTOを **Pydanticの`BaseModel`** として実装しています。
+>
+> **なぜPydanticを使うか**:
+> - バリデーション機能を活用できる
+> - 型安全性が向上する
+> - FastAPIとの統合が容易
+> - シリアライゼーションが簡単
+
 ```python
 # DTOはDomain層の型を直接使用
-@dataclass
-class RouteResultDto:
+class RouteResultDto(BaseModel):
     departure: Coordinate  # Domain層の値オブジェクト
 
 # SchemaはAPIに最適な形式
@@ -1092,7 +1157,7 @@ class GenerateRouteUseCase:
 ```python
 # UseCase はインターフェースだけを知っている
 class GenerateRouteUseCase:
-    def __init__(self, gateway: GoogleMapsGatewayIf):  # インターフェースに依存 ✅
+    def __init__(self, gateway: GoogleMapsGateway):  # インターフェースに依存 ✅
         self.gateway = gateway
 ```
 
@@ -1103,8 +1168,8 @@ flowchart LR
     end
     
     subgraph after [逆転後]
-        UC2[UseCase] -->|依存| IF[GoogleMapsGatewayIf]
-        Impl2[GoogleMapsGateway] -.->|実装| IF
+        UC2[UseCase] -->|依存| IF[GoogleMapsGateway]
+        Impl2[GoogleMapsGatewayImpl] -.->|実装| IF
     end
 ```
 
@@ -1127,8 +1192,7 @@ flowchart LR
 Google Maps API → 別の地図API に変更したい場合:
 
 変更が必要なファイル:
-  ✅ infrastructure/clients/google_maps_client_impl.py
-  ✅ adapters/gateways/google_maps_gateway_impl.py
+  ✅ infrastructure/gateways/google_maps_gateway_impl.py
 
 変更が不要なファイル:
   ✅ application/usecases/generate_route_usecase.py
@@ -1166,8 +1230,6 @@ DDD（Domain-Driven Design）は、Eric Evans が提唱したソフトウェア�
 | ビジネス用語 | コード上の表現     | 説明                       |
 | ------------ | ------------------ | -------------------------- |
 | 座標         | `Coordinate`       | 緯度と経度のペア           |
-| 緯度         | `Latitude`         | -90〜90度の値              |
-| 経度         | `Longitude`        | -180〜180度の値            |
 | ルート       | Route / Directions | 出発地から目的地までの経路 |
 | 中間地点     | Midpoint           | ルートの途中にある地点     |
 | 目的地       | Destination        | 散歩の終点                 |
@@ -1186,25 +1248,32 @@ DDDには「戦略的設計」と「戦術的設計」がありますが、こ�
 # 1000円札を2枚持っていて、どちらの1000円札かは気にしない
 # → これが「値オブジェクト」的な考え方
 
-@dataclass(frozen=True)  # frozen=True で不変（イミュータブル）に
-class Latitude:
-    """緯度を表す値オブジェクト"""
-    value: float
+class Coordinate(BaseModel):
+    """座標を表す値オブジェクト"""
     
-    def __post_init__(self) -> None:
-        # 生成時にバリデーション（不正な値は作れない）
-        if not (-90.0 <= self.value <= 90.0):
-            raise ValueError(f"緯度は-90〜90の範囲である必要があります: {self.value}")
+    model_config = ConfigDict(frozen=True)  # frozen=True で不変（イミュータブル）に
+    
+    latitude: float = Field(
+        ge=-90.0,
+        le=90.0,
+        description="緯度の値 (-90から90の範囲)",
+    )
+    longitude: float = Field(
+        ge=-180.0,
+        le=180.0,
+        description="経度の値 (-180から180の範囲)",
+    )
+    # Pydanticが自動的にバリデーションを行う（不正な値は作れない）
 ```
 
 **値オブジェクトの特徴:**
 
-| 特徴             | 説明                     | コード例                           |
-| ---------------- | ------------------------ | ---------------------------------- |
-| 不変             | 一度作ったら変更できない | `frozen=True`                      |
-| 自己検証         | 生成時にルールをチェック | `__post_init__`                    |
-| 等価性は値で判断 | 同じ値なら同じ           | `Latitude(35.0) == Latitude(35.0)` |
-| 副作用なし       | メソッドは新しい値を返す | 元のオブジェクトは変わらない       |
+| 特徴             | 説明                     | コード例                                                             |
+| ---------------- | ------------------------ | -------------------------------------------------------------------- |
+| 不変             | 一度作ったら変更できない | `model_config = ConfigDict(frozen=True)`                             |
+| 自己検証         | 生成時にルールをチェック | Pydanticの`Field`によるバリデーション                                |
+| 等価性は値で判断 | 同じ値なら同じ           | `Coordinate(lat=35.0, lng=139.0) == Coordinate(lat=35.0, lng=139.0)` |
+| 副作用なし       | メソッドは新しい値を返す | 元のオブジェクトは変わらない                                         |
 
 **なぜプリミティブ型（float）ではダメなのか？**
 
@@ -1240,12 +1309,12 @@ class User:
 
 ##### 値オブジェクト vs エンティティ
 
-| 観点           | 値オブジェクト           | エンティティ         |
-| -------------- | ------------------------ | -------------------- |
-| 同一性         | 値が同じなら同じ         | IDが同じなら同じ     |
-| 可変性         | 不変（Immutable）        | 可変（Mutable）      |
-| 例             | 座標、金額、日付         | ユーザー、注文、商品 |
-| 本プロジェクト | `Coordinate`, `Latitude` | （現在は未使用）     |
+| 観点           | 値オブジェクト                               | エンティティ         |
+| -------------- | -------------------------------------------- | -------------------- |
+| 同一性         | 値が同じなら同じ                             | IDが同じなら同じ     |
+| 可変性         | 不変（Immutable）                            | 可変（Mutable）      |
+| 例             | 座標、金額、日付                             | ユーザー、注文、商品 |
+| 本プロジェクト | `Coordinate`, `ImageSize`, `StreetViewImage` | （現在は未使用）     |
 
 ##### 3. ドメインサービス（Domain Service）
 
@@ -1285,11 +1354,11 @@ route_service.calculate_midpoint([coord1, coord2, coord3])  # ✅ 自然
 
 #### 🗂️ 本プロジェクトでのDDD適用
 
-| パターン         | 配置場所                | 具体例                                             |
-| ---------------- | ----------------------- | -------------------------------------------------- |
-| 値オブジェクト   | `domain/value_objects/` | `Coordinate`, `Latitude`, `Longitude`, `ImageSize` |
-| ドメインサービス | `domain/services/`      | `route_service`, `coordinate_service`              |
-| ドメイン例外     | `domain/exceptions/`    | `ExternalServiceError`, `RouteGenerationError`     |
+| パターン         | 配置場所                | 具体例                                         |
+| ---------------- | ----------------------- | ---------------------------------------------- |
+| 値オブジェクト   | `domain/value_objects/` | `Coordinate`, `ImageSize`, `StreetViewImage`   |
+| ドメインサービス | `domain/services/`      | `route_service`, `coordinate_service`          |
+| ドメイン例外     | `domain/exceptions/`    | `ExternalServiceError`, `RouteGenerationError` |
 
 #### ✅ DDDのメリット
 
