@@ -43,7 +43,7 @@
 ## アクションアイテム
 
 - [ ] Nearby Search Enterprise のフィールドを消して、Pro版が利用されるようにする
-  - [x] PR作成
+  - [x] PR作成 → https://github.com/nakamaware/snampo/pull/224
   - [ ] マージ
   - [ ] それ以降Proが使われるか確認
 - [ ] アラートの通知先にメンバー全員を追加する
